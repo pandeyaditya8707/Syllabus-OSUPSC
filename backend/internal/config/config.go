@@ -25,6 +25,10 @@ type Config struct {
 	JWTRefreshTTL       time.Duration
 
 	AIEnabled     bool
+	AIProvider    string
+	AIBaseURL     string
+	AIAPIKey      string
+	AIModel       string
 	OllamaBaseURL string
 	OllamaAPIKey  string
 	OllamaModel   string
@@ -87,6 +91,10 @@ func Load() (*Config, error) {
 		JWTAccessTTL:       time.Duration(accessTTLMin) * time.Minute,
 		JWTRefreshTTL:      time.Duration(refreshTTLHours) * time.Hour,
 		AIEnabled:          getEnvBool("AI_ENABLED", true),
+		AIProvider:         strings.ToLower(strings.TrimSpace(getEnv("AI_PROVIDER", "ollama"))),
+		AIBaseURL:          strings.TrimRight(getEnv("AI_BASE_URL", ""), "/"),
+		AIAPIKey:           strings.TrimSpace(getEnv("AI_API_KEY", "")),
+		AIModel:            strings.TrimSpace(getEnv("AI_MODEL", "")),
 		OllamaBaseURL:      strings.TrimRight(getEnv("OLLAMA_BASE_URL", "http://localhost:11434"), "/"),
 		OllamaAPIKey:       strings.TrimSpace(getEnv("OLLAMA_API_KEY", "")),
 		OllamaModel:        getEnv("OLLAMA_MODEL", "gemma3:4b"),

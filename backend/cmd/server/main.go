@@ -78,8 +78,27 @@ func main() {
 	_ = os.MkdirAll(cfg.UploadDir, 0o750)
 	_ = os.MkdirAll(filepath.Clean(cfg.BackupDir), 0o750)
 
-	aiProvider := ai.NewOllamaProvider(cfg.OllamaBaseURL, cfg.OllamaModel, cfg.OllamaTimeout, cfg.OllamaRetries, cfg.AIEnabled, cfg.OllamaNumGPU)
-	aiProvider.SetAPIKey(cfg.OllamaAPIKey)
+	var aiProvider ai.Provider
+	switch cfg.AIProvider {
+	case "openai_compat", "openai", "gemini", "groq", "openrouter":
+		baseURL := cfg.AIBaseURL
+		if baseURL == "" && cfg.AIProvider == "gemini" {
+			baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+		}
+		apiKey := cfg.AIAPIKey
+		if apiKey == "" {
+			apiKey = cfg.OllamaAPIKey
+		}
+		model := cfg.AIModel
+		if model == "" {
+			model = cfg.OllamaModel
+		}
+		aiProvider = ai.NewOpenAICompatProvider(cfg.AIProvider, baseURL, apiKey, model, cfg.OllamaTimeout, cfg.OllamaRetries, cfg.AIEnabled)
+	default:
+		op := ai.NewOllamaProvider(cfg.OllamaBaseURL, cfg.OllamaModel, cfg.OllamaTimeout, cfg.OllamaRetries, cfg.AIEnabled, cfg.OllamaNumGPU)
+		op.SetAPIKey(cfg.OllamaAPIKey)
+		aiProvider = op
+	}
 	aiSvc := ai.NewService(db.DB, aiProvider)
 	handler := app.NewRouter(app.Dependencies{
 		Config: cfg,
