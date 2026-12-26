@@ -29,7 +29,7 @@ services:
       - key: FRONTEND_URL
         sync: false
       - key: AI_ENABLED
-        value: "false"
+        value: "true"
       - key: OLLAMA_BASE_URL
         value: https://ollama.com
       - key: OLLAMA_API_KEY
