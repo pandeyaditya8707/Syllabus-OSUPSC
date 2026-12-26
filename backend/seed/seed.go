@@ -75,7 +75,7 @@ func seedAccounts(tx *gorm.DB) error {
 		_ = tx.Create(&models.UserPreference{
 			ID:                     deterministicID(acc.key + ":pref"),
 			UserID:                 uid,
-			Theme:                  "dark",
+			Theme:                  "light",
 			DailyStudyHours:        6.0,
 			WeeklyAvailabilityJSON: `{"mon":6,"tue":6,"wed":6,"thu":6,"fri":6,"sat":6,"sun":4}`,
 			PreferredSchedule:      "morning",

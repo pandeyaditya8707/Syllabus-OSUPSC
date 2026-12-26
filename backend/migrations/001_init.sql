@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family_id ON refresh_tokens(family
 CREATE TABLE IF NOT EXISTS user_preferences (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    theme TEXT NOT NULL DEFAULT 'dark',
+    theme TEXT NOT NULL DEFAULT 'light',
     daily_study_hours REAL NOT NULL DEFAULT 6.0,
     weekly_availability_json TEXT NOT NULL DEFAULT '{"mon":6,"tue":6,"wed":6,"thu":6,"fri":6,"sat":6,"sun":4}',
     preferred_schedule TEXT NOT NULL DEFAULT 'morning',

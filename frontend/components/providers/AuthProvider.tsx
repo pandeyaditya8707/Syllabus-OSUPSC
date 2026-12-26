@@ -27,7 +27,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [theme, setThemeState] = useState<"dark" | "light">("dark");
+  const [theme, setThemeState] = useState<"dark" | "light">("light");
 
   const applyTheme = useCallback((t: "dark" | "light") => {
     setThemeState(t);
@@ -63,7 +63,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (typeof document !== "undefined") {
-      document.documentElement.classList.add("dark");
+      document.documentElement.classList.remove("dark");
+      document.documentElement.classList.add("light");
     }
     void Promise.resolve().then(refreshProfile);
   }, [refreshProfile]);

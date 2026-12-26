@@ -104,7 +104,7 @@ func (s *Service) Register(input RegisterInput, ip string) (*AuthTokens, error) 
 		pref := &models.UserPreference{
 			ID:                     models.NewUUID(),
 			UserID:                 user.ID,
-			Theme:                  "dark",
+			Theme:                  "light",
 			DailyStudyHours:        6.0,
 			WeeklyAvailabilityJSON: `{"mon":6,"tue":6,"wed":6,"thu":6,"fri":6,"sat":6,"sun":4}`,
 			PreferredSchedule:      "morning",

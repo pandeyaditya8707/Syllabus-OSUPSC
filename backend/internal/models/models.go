@@ -59,7 +59,7 @@ func (r *RefreshToken) BeforeCreate(tx *gorm.DB) error {
 type UserPreference struct {
 	ID                     string     `gorm:"primaryKey;type:text" json:"id"`
 	UserID                 string     `gorm:"uniqueIndex;not null" json:"user_id"`
-	Theme                  string     `gorm:"not null;default:dark" json:"theme"`
+	Theme                  string     `gorm:"not null;default:light" json:"theme"`
 	DailyStudyHours        float64    `gorm:"not null;default:6.0" json:"daily_study_hours"`
 	WeeklyAvailabilityJSON string     `gorm:"not null" json:"weekly_availability_json"`
 	PreferredSchedule      string     `gorm:"not null;default:morning" json:"preferred_schedule"`
