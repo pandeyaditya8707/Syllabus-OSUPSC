@@ -1,4 +1,8 @@
-import type { AuthResponse } from "@/types";
+import type {
+  AdminActivityResponse,
+  AdminUsersResponse,
+  AuthResponse,
+} from "@/types";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8080";
@@ -50,15 +54,21 @@ async function refreshAccessToken(): Promise<string | null> {
         body: JSON.stringify({ refresh_token: refresh }),
       });
       if (!res.ok) {
-        clearStoredTokens();
-        return null;
+        if (res.status === 401 || res.status === 403) {
+          clearStoredTokens();
+          return null;
+        }
+        const errJson = await res.json().catch(() => ({}));
+        throw new ApiError(
+          res.status,
+          errJson?.error?.code || "refresh_unavailable",
+          errJson?.error?.message || `Token refresh failed with status ${res.status}`
+        );
       }
       const json = await res.json();
       const data = json.data as AuthResponse;
       setStoredTokens(data.access_token, data.refresh_token);
       return data.access_token;
-    } catch {
-      return null;
     } finally {
       refreshPromise = null;
     }
@@ -95,6 +105,9 @@ export async function apiFetch<T>(
       });
       const retryJson = await retryRes.json().catch(() => ({}));
       if (!retryRes.ok) {
+        if (retryRes.status === 401 || retryRes.status === 403) {
+          clearStoredTokens();
+        }
         throw new ApiError(
           retryRes.status,
           retryJson?.error?.code || "api_error",
@@ -114,6 +127,34 @@ export async function apiFetch<T>(
     );
   }
   return json.data as T;
+}
+
+export async function fetchAdminUsers(params?: {
+  search?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<AdminUsersResponse> {
+  const sp = new URLSearchParams();
+  if (params?.search) sp.set("search", params.search);
+  if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+  if (params?.offset !== undefined) sp.set("offset", String(params.offset));
+  const qs = sp.toString();
+  return apiFetch<AdminUsersResponse>(`/api/v1/admin/users${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchAdminActivity(params?: {
+  user_id?: string;
+  action?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<AdminActivityResponse> {
+  const sp = new URLSearchParams();
+  if (params?.user_id) sp.set("user_id", params.user_id);
+  if (params?.action) sp.set("action", params.action);
+  if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+  if (params?.offset !== undefined) sp.set("offset", String(params.offset));
+  const qs = sp.toString();
+  return apiFetch<AdminActivityResponse>(`/api/v1/admin/activity${qs ? `?${qs}` : ""}`);
 }
 
 export function getApiBase(): string {

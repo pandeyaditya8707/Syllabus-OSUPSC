@@ -2,6 +2,7 @@ package auth
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/syllabusos/backend/internal/middleware"
 )
@@ -59,7 +60,11 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	var input RefreshInput
 	_ = middleware.DecodeJSONFlexible(r, &input)
-	if err := h.svc.Logout(input.RefreshToken); err != nil {
+	var bearerToken string
+	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
+		bearerToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	}
+	if err := h.svc.Logout(input.RefreshToken, bearerToken, middleware.ClientIP(r)); err != nil {
 		middleware.WriteError(w, err)
 		return
 	}

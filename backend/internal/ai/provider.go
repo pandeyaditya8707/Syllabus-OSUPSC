@@ -51,6 +51,21 @@ func (o *OllamaProvider) SetAPIKey(key string) {
 	o.apiKey = strings.TrimSpace(key)
 }
 
+func truncateErrorText(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if maxChars <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	return string(runes[:maxChars-3]) + "..."
+}
+
 func (o *OllamaProvider) Name() string      { return "ollama" }
 func (o *OllamaProvider) ModelName() string { return o.model }
 func (o *OllamaProvider) IsEnabled() bool   { return o.enabled && o.baseURL != "" && o.model != "" }
@@ -91,6 +106,7 @@ func (o *OllamaProvider) Health(ctx context.Context) bool {
 		return false
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
@@ -162,7 +178,7 @@ func (o *OllamaProvider) Chat(ctx context.Context, systemPrompt, userPrompt stri
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("ollama returned status %d: %s", resp.StatusCode, string(rawResp))
+			lastErr = fmt.Errorf("ollama returned status %d: %s", resp.StatusCode, truncateErrorText(string(rawResp), 300))
 			continue
 		}
 
@@ -172,7 +188,7 @@ func (o *OllamaProvider) Chat(ctx context.Context, systemPrompt, userPrompt stri
 			continue
 		}
 		if parsed.Error != "" {
-			lastErr = errors.New(parsed.Error)
+			lastErr = errors.New(truncateErrorText(parsed.Error, 300))
 			continue
 		}
 		content := strings.TrimSpace(parsed.Message.Content)

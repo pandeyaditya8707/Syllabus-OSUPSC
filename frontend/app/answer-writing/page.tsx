@@ -323,7 +323,7 @@ export default function AnswerWritingPage() {
                         <div className="rounded border bg-[var(--surface)] p-3 space-y-1.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold text-emerald-400">
-                              Live Ollama Rubric ({item.evaluation.evaluator_type})
+                              Live AI Rubric ({item.evaluation.evaluator_type})
                             </span>
                             <Badge tone="green">
                               Score: {item.evaluation.overall_score.toFixed(1)} /{" "}

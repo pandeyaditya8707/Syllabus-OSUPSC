@@ -57,7 +57,7 @@ export default function HomePage() {
           <p className="text-base text-[var(--muted)] sm:text-lg">
             SyllabusOS combines a structured UPSC CSE syllabus, chapter-level learning
             workspace, spaced-repetition revision engine, PYQ practice arena, and
-            deterministic + Ollama adaptive replanning in one unified platform.
+            deterministic + AI adaptive replanning in one unified platform.
           </p>
           <div className="flex flex-wrap gap-3 pt-2">
             <Link href="/register">

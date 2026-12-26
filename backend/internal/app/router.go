@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -36,9 +37,14 @@ type Dependencies struct {
 }
 
 func NewRouter(deps Dependencies) http.Handler {
+	if err := middleware.ConfigureTrustedProxies(deps.Config.TrustProxy, deps.Config.TrustedProxyCIDRS); err != nil {
+		slog.Warn("failed to configure trusted proxies", "error", err)
+	}
+
 	r := chi.NewRouter()
 
 	r.Use(middleware.RecoverMiddleware)
+	r.Use(middleware.SecurityHeadersMiddleware)
 	r.Use(middleware.LoggingMiddleware)
 	r.Use(middleware.MaxBytesMiddleware(deps.Config.MaxUploadBytes))
 	r.Use(cors.Handler(cors.Options{
@@ -240,9 +246,11 @@ func NewRouter(deps Dependencies) http.Handler {
 				air.Get("/runs", aiH.ListRuns)
 			})
 
-			// Admin Content Studio
+			// Admin Content Studio & User Activity
 			priv.Route("/admin", func(adm chi.Router) {
 				adm.Use(middleware.RequireRole("admin"))
+				adm.Get("/users", adminH.ListUsers)
+				adm.Get("/activity", adminH.ListActivity)
 				adm.Post("/chapters", adminH.UpsertChapter)
 				adm.Post("/import/questions/json", adminH.ImportQuestionsJSON)
 				adm.Post("/import/questions/csv", adminH.ImportQuestionsCSV)

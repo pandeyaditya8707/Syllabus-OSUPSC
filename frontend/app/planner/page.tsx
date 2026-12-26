@@ -258,7 +258,7 @@ export default function PlannerPage() {
                   className="accent-emerald-500"
                 />
                 <Bot className="h-3.5 w-3.5 text-emerald-400" />
-                Use Ollama Advice
+                Use AI Advice
               </label>
               <Button size="sm" variant="amber" onClick={triggerReplan} disabled={busy}>
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -277,7 +277,7 @@ export default function PlannerPage() {
                     Proposed Revised Plan v{plan.proposed_version.version_number}
                   </h3>
                   {plan.proposed_version.ai_used && (
-                    <Badge tone="blue">Ollama Assisted</Badge>
+                    <Badge tone="blue">AI Assisted</Badge>
                   )}
                 </div>
                 <div className="flex items-center gap-2">

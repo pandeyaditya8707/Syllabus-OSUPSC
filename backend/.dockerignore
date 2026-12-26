@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+data/
+uploads/
+backups/
+bin/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.exe
+*.test
+server

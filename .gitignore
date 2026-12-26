@@ -1,5 +1,6 @@
 # Dependencies
 node_modules/
+.venv/
 frontend/.next/
 frontend/out/
 
@@ -20,8 +21,9 @@ backups/
 
 # Environment
 .env
-.env.local
-.env.production.local
+.env.*
+!.env.example
+!.env.*.example
 frontend/.env.local
 
 # OS & Editor

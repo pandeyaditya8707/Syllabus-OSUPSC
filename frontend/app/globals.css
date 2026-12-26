@@ -2,6 +2,8 @@
 
 :root,
 html.light {
+  --font-geist-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-geist-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   --background: #f6f8fa;
   --surface: #ffffff;
   --surface-2: #f1f4f8;
