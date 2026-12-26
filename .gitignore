@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+frontend/.next/
+frontend/out/
+
+# Binaries & build outputs
+backend/bin/
+backend/server
+*.exe
+*.test
+
+# Databases & uploads
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+backend/data/
+backend/uploads/
+backups/
+
+# Environment
+.env
+.env.local
+.env.production.local
+frontend/.env.local
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
