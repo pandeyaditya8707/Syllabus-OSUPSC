@@ -4,16 +4,11 @@ services:
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    # IMPORTANT: Persistent disks on Render require a paid instance type (e.g., starter).
-    # Render Free web services have ephemeral filesystems and lose SQLite data on restart.
-    # Always keep numInstances = 1 for SQLite persistent disk deployments.
-    plan: starter
-    numInstances: 1
+    # Render Free tier ($0/mo, no card, ephemeral filesystem).
+    # NOTE: SQLite data resets whenever the free container restarts or redeploys.
+    # For permanent $0 persistence later, switch the database to free Postgres (Neon/Supabase).
+    plan: free
     healthCheckPath: /health
-    disk:
-      name: syllabusos-sqlite-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: APP_ENV
         value: production
@@ -24,17 +19,17 @@ services:
       - key: DATABASE_DRIVER
         value: sqlite
       - key: DATABASE_PATH
-        value: /var/data/syllabusos.db
+        value: /tmp/syllabusos.db
       - key: UPLOAD_DIR
-        value: /var/data/uploads
+        value: /tmp/uploads
       - key: BACKUP_DIR
-        value: /var/data/backups
+        value: /tmp/backups
       - key: JWT_SECRET
         generateValue: true
       - key: FRONTEND_URL
         sync: false
       - key: AI_ENABLED
-        value: "true"
+        value: "false"
       - key: OLLAMA_BASE_URL
         value: https://ollama.com
       - key: OLLAMA_API_KEY
@@ -46,7 +41,7 @@ services:
       - key: OLLAMA_MAX_RETRIES
         value: "2"
       - key: AI_EVAL_INTERVAL_MINUTES
-        value: "10"
+        value: "15"
       - key: SCHEDULER_ENABLED
         value: "true"
       - key: SEED_ON_STARTUP
@@ -57,7 +52,7 @@ services:
     runtime: docker
     rootDir: frontend
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
     envVars:
       - key: PORT
         value: "3000"
