@@ -49,12 +49,14 @@ type PlanRecommendationInput struct {
 }
 
 type AIPlanAdvice struct {
-	Summary           string   `json:"summary"`
-	PriorityTopicIDs  []string `json:"priority_topic_ids"`
-	Tradeoffs         []string `json:"tradeoffs"`
-	SuggestedStrategy string   `json:"suggested_strategy"`
-	UsedAI            bool     `json:"used_ai"`
-	FallbackReason    string   `json:"fallback_reason,omitempty"`
+	Summary            string   `json:"summary"`
+	PrioritySubjectIDs []string `json:"priority_subject_ids,omitempty"`
+	PriorityTopicIDs   []string `json:"priority_topic_ids"`
+	AllSubjectsDaily   bool     `json:"all_subjects_daily,omitempty"`
+	Tradeoffs          []string `json:"tradeoffs"`
+	SuggestedStrategy  string   `json:"suggested_strategy"`
+	UsedAI             bool     `json:"used_ai"`
+	FallbackReason     string   `json:"fallback_reason,omitempty"`
 }
 
 type GenerateQuestionsInput struct {
@@ -148,6 +150,28 @@ func (s *Service) RecommendPlan(ctx context.Context, userID string, reason strin
 	var pref models.UserPreference
 	_ = s.db.Where("user_id = ?", userID).First(&pref).Error
 
+	var subjects []models.SyllabusSubject
+	_ = s.db.Order("sort_order ASC, name ASC").Find(&subjects).Error
+	subjectList := make([]map[string]string, 0, len(subjects))
+	for _, sb := range subjects {
+		subjectList = append(subjectList, map[string]string{
+			"id":   sb.ID,
+			"name": sb.Name,
+			"code": sb.Code,
+		})
+	}
+
+	var pendingTopics []models.SyllabusTopic
+	_ = s.db.Where("node_type != ?", "subtopic").Order("priority_weight DESC, sort_order ASC").Limit(50).Find(&pendingTopics).Error
+	topicList := make([]map[string]string, 0, len(pendingTopics))
+	for _, tp := range pendingTopics {
+		topicList = append(topicList, map[string]string{
+			"id":         tp.ID,
+			"title":      tp.Title,
+			"subject_id": tp.SubjectID,
+		})
+	}
+
 	weakIDs := make([]string, 0, len(weakProgs))
 	for _, w := range weakProgs {
 		weakIDs = append(weakIDs, w.TopicID)
@@ -163,15 +187,20 @@ func (s *Service) RecommendPlan(ctx context.Context, userID string, reason strin
 		"due_revisions_count":  len(dueRevs),
 		"weak_topics_count":    len(weakProgs),
 		"weak_topic_ids":       weakIDs,
-		"reason":               reason,
+		"subjects":             subjectList,
+		"topics":               topicList,
+		"user_prompt":          reason,
 	}
 	ctxBytes, _ := json.Marshal(ctxMap)
 
 	var errMsg string
 	if s.provider != nil && s.provider.IsEnabled() {
-		sys := `You are the SyllabusOS adaptive planner AI engine. Analyze the live student context and return STRICT JSON matching:
-{"summary": string, "priority_topic_ids": string[], "tradeoffs": string[], "suggested_strategy": string}.
-Only include topic IDs from weak_topic_ids or leave priority_topic_ids empty.`
+		sys := `You are the SyllabusOS adaptive planner AI engine. Analyze the live student context AND the student's natural-language planning request ("user_prompt"). Return STRICT JSON matching:
+{"summary": string, "priority_subject_ids": string[], "priority_topic_ids": string[], "all_subjects_daily": boolean, "tradeoffs": string[], "suggested_strategy": string}.
+Rules:
+- Put requested starting/priority subjects FIRST in priority_subject_ids using ONLY exact IDs from subjects.
+- Set all_subjects_daily to true if the student asks to study all/multiple subjects every day or rotate daily.
+- priority_topic_ids must contain ONLY exact IDs from topics or weak_topic_ids.`
 		usr := fmt.Sprintf("Live Student Context: %s", string(ctxBytes))
 
 		start := time.Now()
@@ -180,14 +209,27 @@ Only include topic IDs from weak_topic_ids or leave priority_topic_ids empty.`
 		if err == nil {
 			var parsed AIPlanAdvice
 			if jsonErr := json.Unmarshal([]byte(raw), &parsed); jsonErr == nil && parsed.Summary != "" {
-				filtered := make([]string, 0)
+				filteredTopics := make([]string, 0)
 				for _, tid := range parsed.PriorityTopicIDs {
 					var cnt int64
 					if s.db.Model(&models.SyllabusTopic{}).Where("id = ?", tid).Count(&cnt).Error == nil && cnt > 0 {
-						filtered = append(filtered, tid)
+						filteredTopics = append(filteredTopics, tid)
 					}
 				}
-				parsed.PriorityTopicIDs = filtered
+				filteredSubjects := make([]string, 0)
+				seenSub := make(map[string]bool)
+				for _, sid := range parsed.PrioritySubjectIDs {
+					if seenSub[sid] {
+						continue
+					}
+					var cnt int64
+					if s.db.Model(&models.SyllabusSubject{}).Where("id = ?", sid).Count(&cnt).Error == nil && cnt > 0 {
+						filteredSubjects = append(filteredSubjects, sid)
+						seenSub[sid] = true
+					}
+				}
+				parsed.PriorityTopicIDs = filteredTopics
+				parsed.PrioritySubjectIDs = filteredSubjects
 				parsed.UsedAI = true
 				s.logRun(userID, "plan_recommendation", reason, raw, "success", "", latency)
 				return &parsed, nil

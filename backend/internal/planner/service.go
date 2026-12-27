@@ -27,19 +27,27 @@ func NewService(db *gorm.DB, aiSvc *ai.Service) *Service {
 }
 
 type GeneratePlanInput struct {
-	Title          string   `json:"title"`
-	StartDate      string   `json:"start_date"`
-	DailyHours     *float64 `json:"daily_hours"`
-	HorizonDays    int      `json:"horizon_days"`
-	IncludeStages  []string `json:"include_stages"`
-	AutoApprove    *bool    `json:"auto_approve"`
+	Title              string   `json:"title"`
+	Prompt             string   `json:"prompt"`
+	StartDate          string   `json:"start_date"`
+	DailyHours         *float64 `json:"daily_hours"`
+	HorizonDays        int      `json:"horizon_days"`
+	IncludeStages      []string `json:"include_stages"`
+	PrioritySubjectIDs []string `json:"priority_subject_ids"`
+	AllSubjectsDaily   *bool    `json:"all_subjects_daily"`
+	UseAI              bool     `json:"use_ai"`
+	AutoApprove        *bool    `json:"auto_approve"`
 }
 
 type ReplanInput struct {
-	Reason        string `json:"reason"`
-	UseAI         bool   `json:"use_ai"`
-	AutoApprove   bool   `json:"auto_approve"`
-	HorizonDays   int    `json:"horizon_days"`
+	Reason             string   `json:"reason"`
+	Prompt             string   `json:"prompt"`
+	UseAI              bool     `json:"use_ai"`
+	AutoApprove        bool     `json:"auto_approve"`
+	HorizonDays        int      `json:"horizon_days"`
+	DailyHours         *float64 `json:"daily_hours"`
+	PrioritySubjectIDs []string `json:"priority_subject_ids"`
+	AllSubjectsDaily   *bool    `json:"all_subjects_daily"`
 }
 
 type UpdateTaskInput struct {
@@ -96,16 +104,58 @@ func (s *Service) Generate(ctx context.Context, userID string, input GeneratePla
 	var pref models.UserPreference
 	_ = s.db.Where("user_id = ?", userID).First(&pref).Error
 
+	var subjects []models.SyllabusSubject
+	_ = s.db.Order("sort_order ASC, name ASC").Find(&subjects).Error
+	subNameByID := make(map[string]string, len(subjects))
+	for _, sb := range subjects {
+		subNameByID[sb.ID] = sb.Name
+	}
+
+	parsedPrompt := parsePlanPrompt(input.Prompt, subjects)
+
+	// Optional AI advice when prompt is supplied and AI requested
+	var aiAdvice *ai.AIPlanAdvice
+	aiUsed := false
+	if input.UseAI && strings.TrimSpace(input.Prompt) != "" && s.aiSvc != nil {
+		if adv, advErr := s.aiSvc.RecommendPlan(ctx, userID, input.Prompt); advErr == nil && adv != nil {
+			aiAdvice = adv
+			aiUsed = adv.UsedAI
+		}
+	}
+
 	dailyHours := goal.DailyHours
 	if input.DailyHours != nil && *input.DailyHours > 0 {
 		dailyHours = *input.DailyHours
+	} else if parsedPrompt.DailyHours > 0 {
+		dailyHours = parsedPrompt.DailyHours
 	}
 	if dailyHours <= 0 {
 		dailyHours = 6.0
 	}
+	if dailyHours > 16 {
+		dailyHours = 16
+	}
 	dailyCapMinutes := int(math.Round(dailyHours * 60))
 	if dailyCapMinutes < 60 {
 		dailyCapMinutes = 60
+	}
+
+	var aiPrioSubs []string
+	aiAllDaily := false
+	if aiAdvice != nil {
+		aiPrioSubs = aiAdvice.PrioritySubjectIDs
+		aiAllDaily = aiAdvice.AllSubjectsDaily
+	}
+	prioritySubjectIDs := mergeUniqueIDs(input.PrioritySubjectIDs, parsedPrompt.PrioritySubjectIDs, aiPrioSubs)
+	allSubjectsDaily := parsedPrompt.AllSubjectsDaily || aiAllDaily
+	if input.AllSubjectsDaily != nil {
+		allSubjectsDaily = *input.AllSubjectsDaily
+	}
+	priorityNames := make([]string, 0, len(prioritySubjectIDs))
+	for _, sid := range prioritySubjectIDs {
+		if nm, ok := subNameByID[sid]; ok {
+			priorityNames = append(priorityNames, nm)
+		}
 	}
 
 	startDate := time.Now().UTC().Truncate(24 * time.Hour)
@@ -181,15 +231,62 @@ func (s *Service) Generate(ctx context.Context, userID string, input GeneratePla
 		feasibilityNote = fmt.Sprintf("Tight deadline warning: ~%.0f hrs of pending topics vs ~%.0f hrs available before %s. High-priority GS topics are prioritized.", totalPendingHours, totalAvailableHours, goal.TargetExamDate)
 	}
 
-	// Build tasks deterministically across horizon days
+	// Build tasks deterministically across horizon days (honoring prompt subject order & all-subjects-daily mode)
 	endDate := startDate.AddDate(0, 0, horizon-1)
 	title := strings.TrimSpace(input.Title)
 	if title == "" {
-		title = fmt.Sprintf("%s Adaptive Plan", goal.TargetAttempt)
+		if len(priorityNames) > 0 && allSubjectsDaily {
+			title = fmt.Sprintf("%s — %s First (All Subjects Daily)", goal.TargetAttempt, priorityNames[0])
+		} else if len(priorityNames) > 0 {
+			title = fmt.Sprintf("%s — %s Focus Plan", goal.TargetAttempt, priorityNames[0])
+		} else if allSubjectsDaily {
+			title = fmt.Sprintf("%s — All Subjects Daily Plan", goal.TargetAttempt)
+		} else {
+			title = fmt.Sprintf("%s Adaptive Plan", goal.TargetAttempt)
+		}
 	}
 
 	planID := models.NewUUID()
-	tasks := buildDeterministicTasks(planID, 1, userID, startDate, horizon, dailyCapMinutes, pref.BufferDayOfWeek, pendingTopics, dueRevs, weakSet, prereqMap, s.db)
+	var tasks []models.PlanTask
+	blockMins := 0
+	activeSubjects := 0
+	if len(prioritySubjectIDs) > 0 || allSubjectsDaily {
+		tasks, blockMins, activeSubjects = buildMultiSubjectTasks(
+			planID, 1, userID, startDate, horizon, dailyCapMinutes, pref.BufferDayOfWeek,
+			pendingTopics, dueRevs, weakSet, prioritySubjectIDs, allSubjectsDaily, s.db,
+		)
+	} else {
+		tasks = buildDeterministicTasks(planID, 1, userID, startDate, horizon, dailyCapMinutes, pref.BufferDayOfWeek, pendingTopics, dueRevs, weakSet, prereqMap, s.db)
+	}
+
+	strategyNote := buildStrategyNote(priorityNames, allSubjectsDaily, blockMins, activeSubjects, dailyHours, aiUsed, input.Prompt)
+	if strategyNote != "" {
+		feasibilityNote = strategyNote + " " + feasibilityNote
+	}
+
+	verReason := "Initial study plan generation"
+	if p := strings.TrimSpace(input.Prompt); p != "" {
+		verReason = fmt.Sprintf("Generated from prompt: %s", p)
+	}
+
+	aiRecObj := map[string]any{}
+	if aiAdvice != nil {
+		aiRecObj["summary"] = aiAdvice.Summary
+		aiRecObj["tradeoffs"] = aiAdvice.Tradeoffs
+		aiRecObj["suggested_strategy"] = aiAdvice.SuggestedStrategy
+		aiRecObj["fallback_reason"] = aiAdvice.FallbackReason
+		aiRecObj["priority_subject_ids"] = prioritySubjectIDs
+		aiRecObj["all_subjects_daily"] = allSubjectsDaily
+	}
+	if strategyNote != "" {
+		if existing, _ := aiRecObj["summary"].(string); existing == "" {
+			aiRecObj["summary"] = strategyNote
+		}
+		aiRecObj["priority_subject_ids"] = prioritySubjectIDs
+		aiRecObj["all_subjects_daily"] = allSubjectsDaily
+	}
+	aiRecBytes, _ := json.Marshal(aiRecObj)
+	aiRecJSON := string(aiRecBytes)
 
 	autoApprove := true
 	if input.AutoApprove != nil {
@@ -241,11 +338,11 @@ func (s *Service) Generate(ctx context.Context, userID string, input GeneratePla
 			ID:                   models.NewUUID(),
 			PlanID:               planID,
 			VersionNumber:        1,
-			Reason:               "Initial study plan generation",
+			Reason:               verReason,
 			Status:               verStatus,
 			SnapshotJSON:         string(snapBytes),
-			AIRecommendationJSON: "{}",
-			AIUsed:               false,
+			AIRecommendationJSON: aiRecJSON,
+			AIUsed:               aiUsed,
 			ApprovedAt:           approvedAt,
 		}
 		return tx.Create(pv).Error
@@ -358,12 +455,35 @@ func (s *Service) Replan(ctx context.Context, userID string, input ReplanInput) 
 	var pref models.UserPreference
 	_ = s.db.Where("user_id = ?", userID).First(&pref).Error
 
+	var subjects []models.SyllabusSubject
+	_ = s.db.Order("sort_order ASC, name ASC").Find(&subjects).Error
+	subNameByID := make(map[string]string, len(subjects))
+	for _, sb := range subjects {
+		subNameByID[sb.ID] = sb.Name
+	}
+
+	combinedPrompt := strings.TrimSpace(input.Prompt)
+	if combinedPrompt == "" {
+		combinedPrompt = strings.TrimSpace(input.Reason)
+	} else if r := strings.TrimSpace(input.Reason); r != "" && r != combinedPrompt {
+		combinedPrompt = combinedPrompt + " | " + r
+	}
+	parsedPrompt := parsePlanPrompt(combinedPrompt, subjects)
+
 	dailyHours := goal.DailyHours
+	if input.DailyHours != nil && *input.DailyHours > 0 {
+		dailyHours = *input.DailyHours
+	} else if parsedPrompt.DailyHours > 0 {
+		dailyHours = parsedPrompt.DailyHours
+	}
 	if dailyHours <= 0 {
 		dailyHours = pref.DailyStudyHours
 	}
 	if dailyHours <= 0 {
 		dailyHours = 6.0
+	}
+	if dailyHours > 16 {
+		dailyHours = 16
 	}
 	dailyCapMinutes := int(math.Round(dailyHours * 60))
 
@@ -398,13 +518,28 @@ func (s *Service) Replan(ctx context.Context, userID string, input ReplanInput) 
 	aiRecJSON := "{}"
 	aiUsed := false
 	if input.UseAI && s.aiSvc != nil {
-		adv, err := s.aiSvc.RecommendPlan(ctx, userID, input.Reason)
+		adv, err := s.aiSvc.RecommendPlan(ctx, userID, combinedPrompt)
 		if err == nil && adv != nil {
 			aiAdvice = adv
 			aiUsed = adv.UsedAI
-			if b, err := json.Marshal(adv); err == nil {
-				aiRecJSON = string(b)
-			}
+		}
+	}
+
+	var aiPrioSubs []string
+	aiAllDaily := false
+	if aiAdvice != nil {
+		aiPrioSubs = aiAdvice.PrioritySubjectIDs
+		aiAllDaily = aiAdvice.AllSubjectsDaily
+	}
+	prioritySubjectIDs := mergeUniqueIDs(input.PrioritySubjectIDs, parsedPrompt.PrioritySubjectIDs, aiPrioSubs)
+	allSubjectsDaily := parsedPrompt.AllSubjectsDaily || aiAllDaily
+	if input.AllSubjectsDaily != nil {
+		allSubjectsDaily = *input.AllSubjectsDaily
+	}
+	priorityNames := make([]string, 0, len(prioritySubjectIDs))
+	for _, sid := range prioritySubjectIDs {
+		if nm, ok := subNameByID[sid]; ok {
+			priorityNames = append(priorityNames, nm)
 		}
 	}
 
@@ -414,29 +549,6 @@ func (s *Service) Replan(ctx context.Context, userID string, input ReplanInput) 
 			priorityBoost[tid] = true
 		}
 	}
-
-	// Combine overdue + future incomplete tasks, avoiding dumping everything onto Day +1
-	pool := make([]models.PlanTask, 0, len(overdueTasks)+len(futureTasks))
-	for _, t := range overdueTasks {
-		t.Priority = minInt(5, t.Priority+1)
-		if t.TopicID != nil && priorityBoost[*t.TopicID] {
-			t.Priority = 5
-		}
-		pool = append(pool, t)
-	}
-	for _, t := range futureTasks {
-		if t.TopicID != nil && priorityBoost[*t.TopicID] {
-			t.Priority = minInt(5, t.Priority+1)
-		}
-		pool = append(pool, t)
-	}
-
-	sort.SliceStable(pool, func(i, j int) bool {
-		if pool[i].Priority != pool[j].Priority {
-			return pool[i].Priority > pool[j].Priority
-		}
-		return pool[i].ScheduledDate < pool[j].ScheduledDate
-	})
 
 	horizon := input.HorizonDays
 	if horizon <= 0 {
@@ -457,77 +569,166 @@ func (s *Service) Replan(ctx context.Context, userID string, input ReplanInput) 
 		newVersion = maxExistingVer + 1
 	}
 
-	// Distribute evenly across upcoming days within dailyCapMinutes (reserving buffer day)
-	dayLoad := make(map[string]int)
-	reallocated := make([]models.PlanTask, 0, len(pool))
+	reallocated := make([]models.PlanTask, 0)
 	changes := make([]models.PlanChange, 0)
+	strategyNote := ""
 
-	// Deduplicate by topic+activity_type
-	seenKey := make(map[string]bool)
+	// If user asked for specific starting subject(s) or daily all-subject rotation, rebuild incomplete schedule cleanly!
+	if len(prioritySubjectIDs) > 0 || allSubjectsDaily {
+		var topics []models.SyllabusTopic
+		_ = s.db.Order("priority_weight DESC, sort_order ASC").Find(&topics).Error
 
-	for _, t := range pool {
-		if t.TopicID != nil && *t.TopicID != "" {
-			k := *t.TopicID + ":" + t.ActivityType
-			if seenKey[k] {
-				continue
+		var progs []models.TopicProgress
+		_ = s.db.Where("user_id = ?", userID).Find(&progs).Error
+		completedSet := make(map[string]bool)
+		weakSet := make(map[string]bool)
+		for _, p := range progs {
+			if p.Status == "read" || p.Status == "notes_ready" || p.Status == "practiced" || p.Status == "mastered" || p.CompletionPercent >= 100 {
+				completedSet[p.TopicID] = true
 			}
-			seenKey[k] = true
+			if p.IsWeak {
+				weakSet[p.TopicID] = true
+			}
+		}
+		for tid := range priorityBoost {
+			weakSet[tid] = true
 		}
 
-		placed := false
-		for offset := 0; offset < horizon; offset++ {
-			d := today.AddDate(0, 0, offset)
-			// Keep buffer day light (max 40% load for overdue catchup)
-			capMins := dailyCapMinutes
-			if int(d.Weekday()) == pref.BufferDayOfWeek {
-				capMins = int(float64(dailyCapMinutes) * 0.4)
+		pendingTopics := make([]models.SyllabusTopic, 0)
+		for _, t := range topics {
+			if !completedSet[t.ID] && t.NodeType != "subtopic" {
+				pendingTopics = append(pendingTopics, t)
 			}
-			dStr := d.Format("2006-01-02")
-			if dayLoad[dStr]+t.EstimatedMinutes <= capMins {
-				oldDate := t.ScheduledDate
-				newTask := t
-				newTask.ID = models.NewUUID()
-				newTask.PlanVersion = newVersion
-				newTask.ScheduledDate = dStr
-				newTask.Status = "pending"
-				reallocated = append(reallocated, newTask)
-				dayLoad[dStr] += t.EstimatedMinutes
-				placed = true
+		}
 
-				if oldDate != dStr || t.Status == "overdue" {
-					changes = append(changes, models.PlanChange{
-						ID:          models.NewUUID(),
-						PlanID:      plan.ID,
-						FromVersion: plan.CurrentVersion,
-						ToVersion:   newVersion,
-						ChangeType:  "rescheduled",
-						TaskID:      &newTask.ID,
-						TopicID:     t.TopicID,
-						OldDate:     oldDate,
-						NewDate:     dStr,
-						Explanation: fmt.Sprintf("Redistributed %q from %s to %s within %.1f hr daily cap", t.Title, oldDate, dStr, dailyHours),
-					})
+		var dueRevs []models.RevisionSchedule
+		_ = s.db.Where("user_id = ? AND status IN ('scheduled', 'due', 'overdue')", userID).
+			Order("scheduled_date ASC").Find(&dueRevs).Error
+
+		var blockMins, activeSubjects int
+		reallocated, blockMins, activeSubjects = buildMultiSubjectTasks(
+			plan.ID, newVersion, userID, today, horizon, dailyCapMinutes, pref.BufferDayOfWeek,
+			pendingTopics, dueRevs, weakSet, prioritySubjectIDs, allSubjectsDaily, s.db,
+		)
+		strategyNote = buildStrategyNote(priorityNames, allSubjectsDaily, blockMins, activeSubjects, dailyHours, aiUsed, combinedPrompt)
+		changes = append(changes, models.PlanChange{
+			ID:          models.NewUUID(),
+			PlanID:      plan.ID,
+			FromVersion: plan.CurrentVersion,
+			ToVersion:   newVersion,
+			ChangeType:  "rebalanced",
+			OldDate:     todayStr,
+			NewDate:     today.AddDate(0, 0, horizon-1).Format("2006-01-02"),
+			Explanation: strategyNote,
+		})
+	} else {
+		// Combine overdue + future incomplete tasks, avoiding dumping everything onto Day +1
+		pool := make([]models.PlanTask, 0, len(overdueTasks)+len(futureTasks))
+		for _, t := range overdueTasks {
+			t.Priority = minInt(5, t.Priority+1)
+			if t.TopicID != nil && priorityBoost[*t.TopicID] {
+				t.Priority = 5
+			}
+			pool = append(pool, t)
+		}
+		for _, t := range futureTasks {
+			if t.TopicID != nil && priorityBoost[*t.TopicID] {
+				t.Priority = minInt(5, t.Priority+1)
+			}
+			pool = append(pool, t)
+		}
+
+		sort.SliceStable(pool, func(i, j int) bool {
+			if pool[i].Priority != pool[j].Priority {
+				return pool[i].Priority > pool[j].Priority
+			}
+			return pool[i].ScheduledDate < pool[j].ScheduledDate
+		})
+
+		dayLoad := make(map[string]int)
+		seenKey := make(map[string]bool)
+
+		for _, t := range pool {
+			if t.TopicID != nil && *t.TopicID != "" {
+				k := *t.TopicID + ":" + t.ActivityType
+				if seenKey[k] {
+					continue
 				}
-				break
+				seenKey[k] = true
 			}
-		}
-		if !placed {
-			// Deferred beyond horizon
-			changes = append(changes, models.PlanChange{
-				ID:          models.NewUUID(),
-				PlanID:      plan.ID,
-				FromVersion: plan.CurrentVersion,
-				ToVersion:   newVersion,
-				ChangeType:  "deferred",
-				TopicID:     t.TopicID,
-				OldDate:     t.ScheduledDate,
-				NewDate:     "",
-				Explanation: fmt.Sprintf("Deferred %q beyond %d-day window to prevent daily overload", t.Title, horizon),
-			})
+
+			placed := false
+			for offset := 0; offset < horizon; offset++ {
+				d := today.AddDate(0, 0, offset)
+				capMins := dailyCapMinutes
+				if int(d.Weekday()) == pref.BufferDayOfWeek {
+					capMins = int(float64(dailyCapMinutes) * 0.4)
+				}
+				dStr := d.Format("2006-01-02")
+				if dayLoad[dStr]+t.EstimatedMinutes <= capMins {
+					oldDate := t.ScheduledDate
+					newTask := t
+					newTask.ID = models.NewUUID()
+					newTask.PlanVersion = newVersion
+					newTask.ScheduledDate = dStr
+					newTask.Status = "pending"
+					reallocated = append(reallocated, newTask)
+					dayLoad[dStr] += t.EstimatedMinutes
+					placed = true
+
+					if oldDate != dStr || t.Status == "overdue" {
+						changes = append(changes, models.PlanChange{
+							ID:          models.NewUUID(),
+							PlanID:      plan.ID,
+							FromVersion: plan.CurrentVersion,
+							ToVersion:   newVersion,
+							ChangeType:  "rescheduled",
+							TaskID:      &newTask.ID,
+							TopicID:     t.TopicID,
+							OldDate:     oldDate,
+							NewDate:     dStr,
+							Explanation: fmt.Sprintf("Redistributed %q from %s to %s within %.1f hr daily cap", t.Title, oldDate, dStr, dailyHours),
+						})
+					}
+					break
+				}
+			}
+			if !placed {
+				changes = append(changes, models.PlanChange{
+					ID:          models.NewUUID(),
+					PlanID:      plan.ID,
+					FromVersion: plan.CurrentVersion,
+					ToVersion:   newVersion,
+					ChangeType:  "deferred",
+					TopicID:     t.TopicID,
+					OldDate:     t.ScheduledDate,
+					NewDate:     "",
+					Explanation: fmt.Sprintf("Deferred %q beyond %d-day window to prevent daily overload", t.Title, horizon),
+				})
+			}
 		}
 	}
 
-	reason := strings.TrimSpace(input.Reason)
+	aiRecObj := map[string]any{
+		"priority_subject_ids": prioritySubjectIDs,
+		"all_subjects_daily":   allSubjectsDaily,
+	}
+	if aiAdvice != nil {
+		aiRecObj["summary"] = aiAdvice.Summary
+		aiRecObj["tradeoffs"] = aiAdvice.Tradeoffs
+		aiRecObj["suggested_strategy"] = aiAdvice.SuggestedStrategy
+		aiRecObj["fallback_reason"] = aiAdvice.FallbackReason
+	}
+	if strategyNote != "" {
+		if cur, _ := aiRecObj["summary"].(string); cur == "" {
+			aiRecObj["summary"] = strategyNote
+		}
+	}
+	if b, err := json.Marshal(aiRecObj); err == nil {
+		aiRecJSON = string(b)
+	}
+
+	reason := combinedPrompt
 	if reason == "" {
 		reason = fmt.Sprintf("Adaptive recovery replan for %d overdue task(s)", len(overdueTasks))
 	}
