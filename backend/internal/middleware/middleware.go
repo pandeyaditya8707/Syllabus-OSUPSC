@@ -94,10 +94,22 @@ func DecodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return NewAppError(http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds maximum allowed size")
+		}
 		if errors.Is(err, io.EOF) {
 			return NewAppError(http.StatusBadRequest, "empty_body", "Request body cannot be empty")
 		}
 		return NewAppError(http.StatusBadRequest, "invalid_json", fmt.Sprintf("Invalid JSON payload: %v", err))
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return NewAppError(http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds maximum allowed size")
+		}
+		return NewAppError(http.StatusBadRequest, "invalid_json", "Request body must contain a single JSON value")
 	}
 	return nil
 }
@@ -108,10 +120,22 @@ func DecodeJSONFlexible(r *http.Request, dst any) error {
 	}
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return NewAppError(http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds maximum allowed size")
+		}
 		if errors.Is(err, io.EOF) {
 			return NewAppError(http.StatusBadRequest, "empty_body", "Request body cannot be empty")
 		}
 		return NewAppError(http.StatusBadRequest, "invalid_json", fmt.Sprintf("Invalid JSON payload: %v", err))
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return NewAppError(http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds maximum allowed size")
+		}
+		return NewAppError(http.StatusBadRequest, "invalid_json", "Request body must contain a single JSON value")
 	}
 	return nil
 }
@@ -149,6 +173,15 @@ func RecoverMiddleware(next http.Handler) http.Handler {
 				WriteError(w, NewAppError(http.StatusInternalServerError, "panic", "Internal server error"))
 			}
 		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -213,17 +246,103 @@ func UserRoleFromContext(ctx context.Context) string {
 	return v
 }
 
-func ClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
+var (
+	proxyMu           sync.RWMutex
+	trustAllProxies   bool
+	trustedProxyCIDRs []*net.IPNet
+)
+
+func ConfigureTrustedProxies(trustProxy bool, cidrsCSV string) error {
+	var nets []*net.IPNet
+	for _, raw := range strings.Split(cidrsCSV, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(entry)
+		if err != nil {
+			return fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
+		}
+		nets = append(nets, ipNet)
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	proxyMu.Lock()
+	trustAllProxies = trustProxy
+	trustedProxyCIDRs = nets
+	proxyMu.Unlock()
+	return nil
 }
+
+func ipInCIDRs(ip net.IP, cidrs []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range cidrs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func ClientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = strings.TrimSpace(r.RemoteAddr)
+	}
+
+	proxyMu.RLock()
+	trustAll := trustAllProxies
+	cidrs := trustedProxyCIDRs
+	proxyMu.RUnlock()
+
+	if !trustAll && len(cidrs) == 0 {
+		return remoteHost
+	}
+	if !trustAll && !ipInCIDRs(net.ParseIP(remoteHost), cidrs) {
+		return remoteHost
+	}
+
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return remoteHost
+	}
+	parts := strings.Split(xff, ",")
+
+	if len(cidrs) > 0 {
+		for i := len(parts) - 1; i >= 0; i-- {
+			ip := net.ParseIP(strings.TrimSpace(parts[i]))
+			if ip == nil {
+				break
+			}
+			if ipInCIDRs(ip, cidrs) {
+				continue
+			}
+			return ip.String()
+		}
+		return remoteHost
+	}
+
+	var rightmostValid net.IP
+	for i := len(parts) - 1; i >= 0; i-- {
+		ip := net.ParseIP(strings.TrimSpace(parts[i]))
+		if ip == nil {
+			break
+		}
+		if rightmostValid == nil {
+			rightmostValid = ip
+		}
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		return ip.String()
+	}
+	if rightmostValid != nil {
+		return rightmostValid.String()
+	}
+	return remoteHost
+}
+
+const maxRateLimitEntries = 10000
 
 type rateEntry struct {
 	count   int
@@ -231,18 +350,29 @@ type rateEntry struct {
 }
 
 type RateLimiter struct {
-	mu      sync.Mutex
-	entries map[string]*rateEntry
-	limit   int
-	window  time.Duration
+	mu        sync.Mutex
+	entries   map[string]*rateEntry
+	limit     int
+	window    time.Duration
+	lastSweep time.Time
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	return &RateLimiter{
-		entries: make(map[string]*rateEntry),
-		limit:   limit,
-		window:  window,
+		entries:   make(map[string]*rateEntry),
+		limit:     limit,
+		window:    window,
+		lastSweep: time.Now(),
 	}
+}
+
+func (rl *RateLimiter) evictExpiredLocked(now time.Time) {
+	for k, v := range rl.entries {
+		if now.After(v.resetAt) {
+			delete(rl.entries, k)
+		}
+	}
+	rl.lastSweep = now
 }
 
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
@@ -250,10 +380,38 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 		key := ClientIP(r) + ":" + r.URL.Path
 		now := time.Now()
 
+		sweepEvery := rl.window
+		if sweepEvery <= 0 {
+			sweepEvery = 50 * time.Millisecond
+		}
+
 		rl.mu.Lock()
+		if now.Sub(rl.lastSweep) >= sweepEvery {
+			rl.evictExpiredLocked(now)
+		}
 		entry, ok := rl.entries[key]
-		if !ok || now.After(entry.resetAt) {
+		if !ok {
+			if len(rl.entries) >= maxRateLimitEntries {
+				rl.evictExpiredLocked(now)
+				if len(rl.entries) >= maxRateLimitEntries {
+					evicted := 0
+					for k := range rl.entries {
+						delete(rl.entries, k)
+						evicted++
+						if evicted >= 64 {
+							break
+						}
+					}
+				}
+			}
 			rl.entries[key] = &rateEntry{count: 1, resetAt: now.Add(rl.window)}
+			rl.mu.Unlock()
+			next.ServeHTTP(w, r)
+			return
+		}
+		if now.After(entry.resetAt) {
+			entry.count = 1
+			entry.resetAt = now.Add(rl.window)
 			rl.mu.Unlock()
 			next.ServeHTTP(w, r)
 			return

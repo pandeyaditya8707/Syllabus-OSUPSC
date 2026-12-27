@@ -1,6 +1,7 @@
 package notes
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/syllabusos/backend/internal/config"
 	"github.com/syllabusos/backend/internal/middleware"
@@ -152,8 +154,13 @@ func (s *Service) ToggleBookmark(userID string, input ToggleBookmarkInput) (map[
 	var existing models.Bookmark
 	err := s.db.Where("user_id = ? AND entity_type = ? AND entity_id = ?", userID, input.EntityType, input.EntityID).First(&existing).Error
 	if err == nil {
-		_ = s.db.Delete(&existing).Error
+		if delErr := s.db.Delete(&existing).Error; delErr != nil {
+			return nil, delErr
+		}
 		return map[string]any{"bookmarked": false}, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
 	}
 	bm := &models.Bookmark{
 		ID:         models.NewUUID(),
@@ -176,11 +183,50 @@ func (s *Service) ListBookmarks(userID string) ([]models.Bookmark, error) {
 	return list, nil
 }
 
+func isValidUTF8Prefix(b []byte, mightTruncate bool) bool {
+	if utf8.Valid(b) {
+		return true
+	}
+	if !mightTruncate || len(b) == 0 {
+		return false
+	}
+	for trim := 1; trim <= 3 && trim <= len(b); trim++ {
+		prefix := b[:len(b)-trim]
+		if utf8.Valid(prefix) {
+			return utf8.RuneStart(b[len(b)-trim])
+		}
+	}
+	return false
+}
+
 func (s *Service) UploadFile(userID string, topicID *string, category, origName, mimeType string, body io.Reader, maxBytes int64) (*models.UploadedFile, error) {
 	ext := strings.ToLower(filepath.Ext(origName))
 	if ext != ".pdf" && ext != ".md" && ext != ".txt" {
 		return nil, middleware.NewAppError(http.StatusBadRequest, "unsupported_file_type", "Only PDF, Markdown, and TXT files are allowed")
 	}
+
+	sniffBuf := make([]byte, 512)
+	headLen, readErr := io.ReadFull(io.LimitReader(body, maxBytes+1), sniffBuf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(readErr, &maxBytesErr) {
+			return nil, middleware.NewAppError(http.StatusRequestEntityTooLarge, "file_too_large", "Uploaded file exceeds size limit")
+		}
+		return nil, readErr
+	}
+	head := sniffBuf[:headLen]
+	detectedMIME := http.DetectContentType(head)
+	if ext == ".pdf" {
+		if !bytes.HasPrefix(head, []byte("%PDF-")) {
+			return nil, middleware.NewAppError(http.StatusBadRequest, "invalid_file_content", "File content does not match PDF header")
+		}
+		detectedMIME = "application/pdf"
+	} else {
+		if bytes.IndexByte(head, 0) >= 0 || !isValidUTF8Prefix(head, headLen == 512) || !strings.HasPrefix(detectedMIME, "text/") {
+			return nil, middleware.NewAppError(http.StatusBadRequest, "invalid_file_content", "Text/Markdown file must contain valid UTF-8 text without binary bytes")
+		}
+	}
+
 	if err := os.MkdirAll(s.cfg.UploadDir, 0o750); err != nil {
 		return nil, err
 	}
@@ -191,13 +237,22 @@ func (s *Service) UploadFile(userID string, topicID *string, category, origName,
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 
-	limited := io.LimitReader(body, maxBytes+1)
+	src := io.MultiReader(bytes.NewReader(head), body)
+	limited := io.LimitReader(src, maxBytes+1)
 	n, err := io.Copy(f, limited)
+	closeErr := f.Close()
 	if err != nil {
 		_ = os.Remove(fullPath)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, middleware.NewAppError(http.StatusRequestEntityTooLarge, "file_too_large", "Uploaded file exceeds size limit")
+		}
 		return nil, err
+	}
+	if closeErr != nil {
+		_ = os.Remove(fullPath)
+		return nil, closeErr
 	}
 	if n > maxBytes {
 		_ = os.Remove(fullPath)
@@ -213,7 +268,7 @@ func (s *Service) UploadFile(userID string, topicID *string, category, origName,
 		TopicID:          topicID,
 		OriginalFilename: filepath.Base(origName),
 		StoredFilename:   storedName,
-		MimeType:         mimeType,
+		MimeType:         detectedMIME,
 		SizeBytes:        n,
 		Category:         category,
 	}
@@ -235,7 +290,16 @@ func (s *Service) ListFiles(userID string) ([]models.UploadedFile, error) {
 func (s *Service) GetFileForDownload(userID, fileID string) (*models.UploadedFile, string, error) {
 	var uf models.UploadedFile
 	if err := s.db.Where("id = ? AND user_id = ?", fileID, userID).First(&uf).Error; err != nil {
-		return nil, "", middleware.NewAppError(http.StatusNotFound, "file_not_found", "File not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, "", middleware.NewAppError(http.StatusNotFound, "file_not_found", "File not found")
+		}
+		return nil, "", err
 	}
-	return &uf, filepath.Join(s.cfg.UploadDir, uf.StoredFilename), nil
+	baseDir := filepath.Clean(s.cfg.UploadDir)
+	targetPath := filepath.Clean(filepath.Join(baseDir, uf.StoredFilename))
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", middleware.NewAppError(http.StatusBadRequest, "invalid_file_path", "Invalid file path")
+	}
+	return &uf, targetPath, nil
 }

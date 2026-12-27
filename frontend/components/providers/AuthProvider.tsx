@@ -3,6 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  ApiError,
   apiFetch,
   clearStoredTokens,
   getStoredTokens,
@@ -52,9 +53,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         applyTheme(data.preferences.theme);
       }
       return data;
-    } catch {
-      clearStoredTokens();
-      setProfile(null);
+    } catch (err: unknown) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearStoredTokens();
+        setProfile(null);
+      }
       return null;
     } finally {
       setLoading(false);

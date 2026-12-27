@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -161,9 +162,24 @@ func (s *Service) SaveOrSubmit(ctx context.Context, userID string, input SaveAns
 	}, nil
 }
 
+func truncateError(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if maxChars <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	return string(runes[:maxChars-3]) + "..."
+}
+
 func (s *Service) evaluateSubmission(ctx context.Context, userID string, sub *models.AnswerSubmission) (*models.AnswerEvaluation, error) {
 	if s.provider == nil || !s.provider.IsEnabled() {
-		return nil, errors.New("Ollama AI engine is disabled; answer saved as submitted without static/fake scoring.")
+		return nil, errors.New("AI service is currently disabled; answer saved as submitted.")
 	}
 
 	type rubricFeedback struct {
@@ -183,19 +199,21 @@ func (s *Service) evaluateSubmission(ctx context.Context, userID string, sub *mo
 	raw, err := s.provider.Chat(ctx, sys, usr, true)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
+		errMsg := truncateError(err.Error(), 300)
 		_ = s.db.Create(&models.AIRun{
 			ID:            models.NewUUID(),
 			UserID:        &userID,
 			RunType:       "answer_evaluation",
 			Provider:      s.provider.Name(),
 			ModelName:     s.provider.ModelName(),
-			PromptSummary: sub.QuestionText,
+			PromptSummary: truncateError(sub.QuestionText, 500),
 			ResponseJSON:  "{}",
 			Status:        "error",
-			ErrorMessage:  err.Error(),
+			ErrorMessage:  errMsg,
 			LatencyMs:     latency,
 		}).Error
-		return nil, fmt.Errorf("Ollama answer evaluation failed: %v", err)
+		slog.Warn("ai answer evaluation failed", "user_id", userID, "submission_id", sub.ID, "error", errMsg)
+		return nil, errors.New("AI service is temporarily unavailable; please retry.")
 	}
 
 	var aiRes struct {
@@ -217,13 +235,14 @@ func (s *Service) evaluateSubmission(ctx context.Context, userID string, sub *mo
 			RunType:       "answer_evaluation",
 			Provider:      s.provider.Name(),
 			ModelName:     s.provider.ModelName(),
-			PromptSummary: sub.QuestionText,
+			PromptSummary: truncateError(sub.QuestionText, 500),
 			ResponseJSON:  raw,
 			Status:        "error",
-			ErrorMessage:  "invalid JSON from Ollama",
+			ErrorMessage:  "invalid JSON from AI provider",
 			LatencyMs:     latency,
 		}).Error
-		return nil, errors.New("Ollama returned invalid JSON for rubric evaluation; answer kept as submitted.")
+		slog.Warn("ai answer evaluation invalid JSON", "user_id", userID, "submission_id", sub.ID)
+		return nil, errors.New("AI service returned an invalid evaluation format; answer kept as submitted.")
 	}
 
 	fb := rubricFeedback{

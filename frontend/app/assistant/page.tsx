@@ -20,6 +20,15 @@ interface Message {
   model?: string;
 }
 
+function formatProviderName(provider?: string): string {
+  const p = (provider || "").trim().toLowerCase();
+  if (!p) return "AI";
+  if (p === "openai" || p === "openai_compat") return "OpenAI";
+  if (p === "gemini") return "Gemini";
+  if (p === "ollama") return "Ollama";
+  return p.charAt(0).toUpperCase() + p.slice(1);
+}
+
 export default function AssistantPage() {
   const [status, setStatus] = useState<{
     ai_enabled: boolean;
@@ -116,7 +125,7 @@ export default function AssistantPage() {
       ]);
       await loadTelemetry();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Ollama request failed";
+      const msg = err instanceof Error ? err.message : "AI request failed";
       setError(msg);
       await loadTelemetry();
     } finally {
@@ -151,6 +160,8 @@ export default function AssistantPage() {
     }
   };
 
+  const providerLabel = formatProviderName(status?.provider);
+
   return (
     <AppShell
       title="Live AI Engine & Mentor"
@@ -162,15 +173,15 @@ export default function AssistantPage() {
             <div className="flex items-center gap-2">
               <Bot className="h-4 w-4 text-emerald-400" />
               <span className="text-sm font-semibold">
-                Ollama Live AI Engine (Zero Static Fallback)
+                {providerLabel} Live AI Engine (Zero Static Fallback)
               </span>
             </div>
             <div className="flex items-center gap-2">
               {status && (
                 <Badge tone={status.healthy ? "green" : "red"}>
                   {status.healthy
-                    ? `Live: ${status.model}`
-                    : `Offline: ${status.model || "disabled"}`}
+                    ? `Live · ${providerLabel}: ${status.model}`
+                    : `Offline · ${providerLabel}: ${status.model || "disabled"}`}
                 </Badge>
               )}
               <Button
@@ -236,7 +247,7 @@ export default function AssistantPage() {
               </div>
             ) : (
               <p className="text-xs text-[var(--muted)]">
-                Click &ldquo;Run Profile Evaluation&rdquo; to have Ollama analyze your live
+                Click &ldquo;Run Profile Evaluation&rdquo; to have the AI engine analyze your live
                 progress, sessions, quizzes, and revisions and dynamically update your profile.
               </p>
             )}
@@ -261,7 +272,7 @@ export default function AssistantPage() {
                   >
                     <div className="mb-1 flex items-center justify-between">
                       <span className="font-semibold">
-                        {m.role === "user" ? "You" : "Ollama AI Engine"}
+                        {m.role === "user" ? "You" : `${providerLabel} AI Engine`}
                       </span>
                       {m.model && <Badge tone="green">{m.model}</Badge>}
                     </div>
@@ -291,7 +302,7 @@ export default function AssistantPage() {
                 ))}
               </Select>
               <Input
-                placeholder="Ask Ollama about your live preparation..."
+                placeholder="Ask the AI mentor about your live preparation..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 className="flex-1 min-w-[200px]"

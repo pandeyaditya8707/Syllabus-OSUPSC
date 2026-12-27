@@ -16,9 +16,17 @@ type Config struct {
 	FrontendURL  string
 	AllowedCORS  []string
 
-	DatabaseDriver     string
-	DatabasePath       string
-	SQLiteBusyTimeout  int
+	DatabaseDriver    string
+	DatabaseURL       string
+	DatabasePath      string
+	SQLiteBusyTimeout int
+	DBMaxOpenConns    int
+	DBMaxIdleConns    int
+	DBConnMaxLifetime time.Duration
+	DBConnMaxIdleTime time.Duration
+
+	TrustProxy        bool
+	TrustedProxyCIDRS string
 
 	JWTSecret           string
 	JWTAccessTTL        time.Duration
@@ -77,6 +85,35 @@ func Load() (*Config, error) {
 	schedIntervalMin := getEnvInt("SCHEDULER_INTERVAL_MINUTES", 15)
 	aiEvalIntervalMin := getEnvInt("AI_EVAL_INTERVAL_MINUTES", 10)
 
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	dbDriver := strings.ToLower(strings.TrimSpace(os.Getenv("DATABASE_DRIVER")))
+	if dbDriver == "" {
+		lowerURL := strings.ToLower(dbURL)
+		if strings.HasPrefix(lowerURL, "postgres://") || strings.HasPrefix(lowerURL, "postgresql://") {
+			dbDriver = "postgres"
+		} else {
+			dbDriver = "sqlite"
+		}
+	}
+	if dbDriver == "postgresql" {
+		dbDriver = "postgres"
+	}
+	if dbDriver != "sqlite" && dbDriver != "postgres" {
+		return nil, fmt.Errorf("unsupported DATABASE_DRIVER %q: must be sqlite or postgres", dbDriver)
+	}
+	if dbDriver == "postgres" && dbURL == "" {
+		return nil, fmt.Errorf("DATABASE_URL is required when DATABASE_DRIVER=postgres")
+	}
+
+	defaultMaxOpen, defaultMaxIdle := 1, 1
+	if dbDriver == "postgres" {
+		defaultMaxOpen, defaultMaxIdle = 10, 2
+	}
+	dbMaxOpenConns := getEnvInt("DB_MAX_OPEN_CONNS", defaultMaxOpen)
+	dbMaxIdleConns := getEnvInt("DB_MAX_IDLE_CONNS", defaultMaxIdle)
+	dbConnMaxLifetimeMin := getEnvInt("DB_CONN_MAX_LIFETIME_MINUTES", 30)
+	dbConnMaxIdleSec := getEnvInt("DB_CONN_MAX_IDLE_TIME_SECONDS", 120)
+
 	cfg := &Config{
 		AppEnv:             appEnv,
 		Host:               host,
@@ -84,9 +121,16 @@ func Load() (*Config, error) {
 		LogLevel:           getEnv("LOG_LEVEL", "info"),
 		FrontendURL:        frontendURL,
 		AllowedCORS:        allowedCORS,
-		DatabaseDriver:     getEnv("DATABASE_DRIVER", "sqlite"),
+		DatabaseDriver:     dbDriver,
+		DatabaseURL:        dbURL,
 		DatabasePath:       getEnv("DATABASE_PATH", "./data/syllabusos.db"),
 		SQLiteBusyTimeout:  getEnvInt("SQLITE_BUSY_TIMEOUT_MS", 5000),
+		DBMaxOpenConns:     dbMaxOpenConns,
+		DBMaxIdleConns:     dbMaxIdleConns,
+		DBConnMaxLifetime:  time.Duration(dbConnMaxLifetimeMin) * time.Minute,
+		DBConnMaxIdleTime:  time.Duration(dbConnMaxIdleSec) * time.Second,
+		TrustProxy:         getEnvBool("TRUST_PROXY", false),
+		TrustedProxyCIDRS:  strings.TrimSpace(getEnv("TRUSTED_PROXY_CIDRS", "")),
 		JWTSecret:          jwtSecret,
 		JWTAccessTTL:       time.Duration(accessTTLMin) * time.Minute,
 		JWTRefreshTTL:      time.Duration(refreshTTLHours) * time.Hour,

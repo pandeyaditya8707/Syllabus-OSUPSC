@@ -495,3 +495,39 @@ export interface NotificationItem {
   is_read: boolean;
   created_at: string;
 }
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  full_name: string;
+  role: 'aspirant' | 'admin';
+  is_active: boolean;
+  onboarding_completed: boolean;
+  last_login_at?: string;
+  last_logout_at?: string;
+  login_count: number;
+  created_at: string;
+}
+
+export interface AdminUsersResponse {
+  users: AdminUserSummary[];
+  total: number;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  user_id?: string;
+  user_email?: string;
+  user_name?: string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  metadata_json: string;
+  ip_address: string;
+  created_at: string;
+}
+
+export interface AdminActivityResponse {
+  logs: AdminAuditLogEntry[];
+  total: number;
+}

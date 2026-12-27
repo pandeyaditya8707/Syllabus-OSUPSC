@@ -8,30 +8,32 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/server ./cmd/server
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata sqlite
+RUN apk add --no-cache ca-certificates tzdata && \
+    addgroup -S appgroup && \
+    adduser -S -G appgroup appuser
+
 WORKDIR /app
 
 COPY --from=builder /app/server /app/server
 
-RUN mkdir -p /var/data /app/uploads /app/backups
+RUN mkdir -p /tmp/uploads /tmp/backups && \
+    chown -R appuser:appgroup /app /tmp/uploads /tmp/backups
 
+# Leave DATABASE_DRIVER unset so DATABASE_URL auto-detects postgres (or set sqlite explicitly).
 ENV APP_ENV=production \
     HOST=0.0.0.0 \
     PORT=10000 \
-    DATABASE_DRIVER=sqlite \
-    DATABASE_PATH=/var/data/syllabusos.db \
-    UPLOAD_DIR=/var/data/uploads \
-    BACKUP_DIR=/var/data/backups \
-    AI_ENABLED=true \
-    OLLAMA_BASE_URL=https://ollama.com \
-    OLLAMA_MODEL=gpt-oss:20b \
-    OLLAMA_TIMEOUT_SECONDS=60 \
-    OLLAMA_MAX_RETRIES=2 \
-    AI_EVAL_INTERVAL_MINUTES=10
+    UPLOAD_DIR=/tmp/uploads \
+    BACKUP_DIR=/tmp/backups \
+    SEED_ON_STARTUP=false \
+    SCHEDULER_ENABLED=false \
+    AI_ENABLED=true
+
+USER appuser
 
 EXPOSE 10000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- "http://127.0.0.1:${PORT}/health" || exit 1
+  CMD wget -qO- "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
 
 CMD ["/app/server"]

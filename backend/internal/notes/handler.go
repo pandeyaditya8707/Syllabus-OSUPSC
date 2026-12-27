@@ -1,6 +1,8 @@
 package notes
 
 import (
+	"errors"
+	"mime"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -93,7 +95,13 @@ func (h *Handler) ListBookmarks(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.UserIDFromContext(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, h.svc.cfg.MaxUploadBytes+64*1024)
 	if err := r.ParseMultipartForm(h.svc.cfg.MaxUploadBytes); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			middleware.WriteError(w, middleware.NewAppError(http.StatusRequestEntityTooLarge, "file_too_large", "Uploaded file exceeds size limit"))
+			return
+		}
 		middleware.WriteError(w, middleware.NewAppError(http.StatusBadRequest, "invalid_upload", "Failed to parse multipart form"))
 		return
 	}
@@ -133,6 +141,11 @@ func (h *Handler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, err)
 		return
 	}
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+meta.OriginalFilename+"\"")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	disp := mime.FormatMediaType("attachment", map[string]string{"filename": meta.OriginalFilename})
+	if disp == "" {
+		disp = "attachment"
+	}
+	w.Header().Set("Content-Disposition", disp)
 	http.ServeFile(w, r, path)
 }

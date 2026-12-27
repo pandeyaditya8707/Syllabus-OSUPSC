@@ -110,6 +110,14 @@ func (g *ExamGoal) BeforeCreate(tx *gorm.DB) error {
 
 func (g *ExamGoal) AfterFind(tx *gorm.DB) error {
 	g.TargetExamDate = normalizeDateStr(g.TargetExamDate)
+	if g.PrelimsDate != nil {
+		v := normalizeDateStr(*g.PrelimsDate)
+		g.PrelimsDate = &v
+	}
+	if g.MainsDate != nil {
+		v := normalizeDateStr(*g.MainsDate)
+		g.MainsDate = &v
+	}
 	return nil
 }
 
@@ -883,5 +891,10 @@ func (s *SchedulerJobRun) BeforeCreate(tx *gorm.DB) error {
 	if s.ID == "" {
 		s.ID = NewUUID()
 	}
+	return nil
+}
+
+func (s *SchedulerJobRun) AfterFind(tx *gorm.DB) error {
+	s.RunDate = normalizeDateStr(s.RunDate)
 	return nil
 }

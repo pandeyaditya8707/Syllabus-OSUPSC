@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/syllabusos/backend/internal/middleware"
 	"github.com/syllabusos/backend/internal/models"
@@ -94,9 +96,12 @@ func (s *Service) Chat(ctx context.Context, userID string, input ChatInput) (*Ch
 	if query == "" {
 		return nil, middleware.NewAppError(http.StatusBadRequest, "empty_query", "Query cannot be empty")
 	}
+	if utf8.RuneCountInString(query) > 4000 {
+		return nil, middleware.NewAppError(http.StatusBadRequest, "query_too_long", "Query must not exceed 4000 characters")
+	}
 	if s.provider == nil || !s.provider.IsEnabled() {
 		s.logRun(userID, "chat", query, "{}", "error", "AI provider is disabled", 0)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "Ollama AI engine is disabled. Configure AI_ENABLED=true and a reachable OLLAMA_BASE_URL.")
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "AI service is currently disabled.")
 	}
 
 	contextSummary := s.buildMinimalContext(userID, query, input.TopicID)
@@ -110,8 +115,10 @@ Do not invent fake PYQs, fake statistics, or static boilerplate. Be concise, dir
 	ans, err := s.provider.Chat(ctx, systemPrompt, userPrompt, false)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logRun(userID, "chat", query, "{}", "error", err.Error(), latency)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", fmt.Sprintf("Ollama inference failed: %v", err))
+		errMsg := truncateErrorText(err.Error(), 300)
+		s.logRun(userID, "chat", query, "{}", "error", errMsg, latency)
+		slog.Warn("ai chat failed", "user_id", userID, "error", errMsg)
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", "AI service is temporarily unavailable; please retry.")
 	}
 
 	s.logRun(userID, "chat", query, ans, "success", "", latency)
@@ -185,14 +192,16 @@ Only include topic IDs from weak_topic_ids or leave priority_topic_ids empty.`
 				s.logRun(userID, "plan_recommendation", reason, raw, "success", "", latency)
 				return &parsed, nil
 			}
-			errMsg = "invalid JSON returned by Ollama"
-			s.logRun(userID, "plan_recommendation", reason, raw, "error", errMsg, latency)
+			s.logRun(userID, "plan_recommendation", reason, raw, "error", "invalid JSON returned by AI provider", latency)
+			errMsg = "AI service returned an invalid response; please retry."
 		} else {
-			errMsg = err.Error()
-			s.logRun(userID, "plan_recommendation", reason, "{}", "error", errMsg, latency)
+			internalErr := truncateErrorText(err.Error(), 300)
+			s.logRun(userID, "plan_recommendation", reason, "{}", "error", internalErr, latency)
+			slog.Warn("ai plan recommendation failed", "user_id", userID, "error", internalErr)
+			errMsg = "AI service is temporarily unavailable; please retry."
 		}
 	} else {
-		errMsg = "AI provider is disabled or unconfigured"
+		errMsg = "AI service is disabled or unconfigured."
 	}
 
 	// Return factual numeric scheduling metadata without static canned AI prose
@@ -220,7 +229,7 @@ func (s *Service) GenerateQuestions(ctx context.Context, userID string, input Ge
 
 	if s.provider == nil || !s.provider.IsEnabled() {
 		s.logRun(userID, "generate_questions", topic.Title, "{}", "error", "AI provider is disabled", 0)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "Ollama AI engine is disabled. Enable Ollama to generate fresh MCQs.")
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "AI service is currently disabled.")
 	}
 
 	sys := `You generate UPSC Prelims style conceptual practice MCQs. Return STRICT JSON:
@@ -231,32 +240,46 @@ Never claim generated questions are official UPSC PYQs.`
 	raw, err := s.provider.Chat(ctx, sys, usr, true)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logRun(userID, "generate_questions", topic.Title, "{}", "error", err.Error(), latency)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", fmt.Sprintf("Ollama MCQ generation failed: %v", err))
+		errMsg := truncateErrorText(err.Error(), 300)
+		s.logRun(userID, "generate_questions", topic.Title, "{}", "error", errMsg, latency)
+		slog.Warn("ai generate questions failed", "user_id", userID, "topic_id", input.TopicID, "error", errMsg)
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", "AI service is temporarily unavailable; please retry.")
 	}
 
 	var parsed struct {
 		Questions []GeneratedQuestion `json:"questions"`
 	}
 	if jsonErr := json.Unmarshal([]byte(raw), &parsed); jsonErr != nil || len(parsed.Questions) == 0 {
-		s.logRun(userID, "generate_questions", topic.Title, raw, "error", "invalid JSON from Ollama", latency)
-		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "Ollama returned invalid MCQ JSON format; please retry.")
+		s.logRun(userID, "generate_questions", topic.Title, raw, "error", "invalid JSON from AI provider", latency)
+		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "AI service returned an invalid response; please retry.")
 	}
 
-	for i := range parsed.Questions {
-		parsed.Questions[i].Note = fmt.Sprintf("Generated live by %s", s.provider.ModelName())
+	validQuestions := make([]GeneratedQuestion, 0, len(parsed.Questions))
+	for _, q := range parsed.Questions {
+		q.Prompt = strings.TrimSpace(q.Prompt)
+		q.Explanation = strings.TrimSpace(q.Explanation)
+		if q.Prompt == "" || len(q.Options) < 2 || q.CorrectIdx < 0 || q.CorrectIdx >= len(q.Options) {
+			continue
+		}
+		q.Note = fmt.Sprintf("Generated live by %s", s.provider.ModelName())
+		validQuestions = append(validQuestions, q)
 	}
+	if len(validQuestions) == 0 {
+		s.logRun(userID, "generate_questions", topic.Title, raw, "error", "no valid questions in AI output", latency)
+		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "AI service returned invalid MCQ items; please retry.")
+	}
+
 	s.logRun(userID, "generate_questions", topic.Title, raw, "success", "", latency)
 	return &GenerateQuestionsResponse{
 		TopicTitle: topic.Title,
 		UsedAI:     true,
-		Questions:  parsed.Questions,
+		Questions:  validQuestions,
 	}, nil
 }
 
 func (s *Service) GenerateAnswerPrompt(ctx context.Context, userID string, input AnswerPromptInput) (*AnswerPromptResponse, error) {
 	if s.provider == nil || !s.provider.IsEnabled() {
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "Ollama AI engine is disabled; cannot generate a dynamic Mains prompt.")
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "AI service is currently disabled.")
 	}
 	words := input.Words
 	if words != 250 {
@@ -284,16 +307,18 @@ func (s *Service) GenerateAnswerPrompt(ctx context.Context, userID string, input
 	raw, err := s.provider.Chat(ctx, sys, usr, true)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logRun(userID, "answer_prompt", topicName, "{}", "error", err.Error(), latency)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", fmt.Sprintf("Ollama prompt generation failed: %v", err))
+		errMsg := truncateErrorText(err.Error(), 300)
+		s.logRun(userID, "answer_prompt", topicName, "{}", "error", errMsg, latency)
+		slog.Warn("ai answer prompt failed", "user_id", userID, "error", errMsg)
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", "AI service is temporarily unavailable; please retry.")
 	}
 
 	var parsed struct {
 		Question string `json:"question"`
 	}
 	if jsonErr := json.Unmarshal([]byte(raw), &parsed); jsonErr != nil || strings.TrimSpace(parsed.Question) == "" {
-		s.logRun(userID, "answer_prompt", topicName, raw, "error", "invalid JSON", latency)
-		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "Ollama returned invalid question JSON.")
+		s.logRun(userID, "answer_prompt", topicName, raw, "error", "invalid JSON from AI provider", latency)
+		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "AI service returned an invalid response; please retry.")
 	}
 	s.logRun(userID, "answer_prompt", topicName, raw, "success", "", latency)
 	return &AnswerPromptResponse{
@@ -400,9 +425,8 @@ func (s *Service) logRun(userID, runType, promptSummary, respJSON, status, errMs
 		model = s.provider.ModelName()
 		provider = s.provider.Name()
 	}
-	if len(promptSummary) > 500 {
-		promptSummary = promptSummary[:500]
-	}
+	promptSummary = truncateErrorText(promptSummary, 500)
+	errMsg = truncateErrorText(errMsg, 500)
 	_ = s.db.Create(&models.AIRun{
 		ID:            models.NewUUID(),
 		UserID:        &userID,

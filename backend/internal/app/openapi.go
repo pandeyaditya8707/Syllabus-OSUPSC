@@ -60,6 +60,8 @@ const openAPISpec = `{
     "/ai/plan-recommendation": { "post": { "summary": "AI schedule advice with deterministic fallback" } },
     "/ai/generate-questions": { "post": { "summary": "Generate practice MCQs or fallback to question bank" } },
     "/notifications": { "get": { "summary": "List notifications" } },
-    "/notifications/{id}/read": { "patch": { "summary": "Mark notification read" } }
+    "/notifications/{id}/read": { "patch": { "summary": "Mark notification read" } },
+    "/admin/users": { "get": { "summary": "List users with login and logout activity summary (admin only)" } },
+    "/admin/activity": { "get": { "summary": "List audit activity logs with filtering and pagination (admin only)" } }
   }
 }`

@@ -14,6 +14,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/syllabusos/backend/internal/config"
 	"github.com/syllabusos/backend/migrations"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -25,8 +26,70 @@ type DB struct {
 }
 
 func Connect(cfg *config.Config) (*DB, error) {
-	if cfg.DatabaseDriver != "sqlite" {
-		return nil, fmt.Errorf("unsupported database driver %q: initial build supports sqlite only", cfg.DatabaseDriver)
+	if cfg == nil {
+		return nil, fmt.Errorf("database config must not be nil")
+	}
+	if cfg.DatabaseDriver != "sqlite" && cfg.DatabaseDriver != "postgres" {
+		return nil, fmt.Errorf("unsupported database driver %q: must be sqlite or postgres", cfg.DatabaseDriver)
+	}
+
+	gormLogLevel := logger.Warn
+	if cfg.LogLevel == "debug" {
+		gormLogLevel = logger.Info
+	}
+
+	nowUTC := func() time.Time {
+		return time.Now().UTC()
+	}
+
+	if cfg.DatabaseDriver == "postgres" {
+		if strings.TrimSpace(cfg.DatabaseURL) == "" {
+			return nil, fmt.Errorf("DATABASE_URL is required when DATABASE_DRIVER=postgres")
+		}
+
+		gdb, err := gorm.Open(postgres.New(postgres.Config{
+			DSN:                  cfg.DatabaseURL,
+			PreferSimpleProtocol: true,
+		}), &gorm.Config{
+			Logger:      logger.Default.LogMode(gormLogLevel),
+			PrepareStmt: false,
+			NowFunc:     nowUTC,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("open postgres database: %w", err)
+		}
+
+		sqlDB, err := gdb.DB()
+		if err != nil {
+			return nil, fmt.Errorf("get underlying sql.DB: %w", err)
+		}
+
+		maxOpen := cfg.DBMaxOpenConns
+		if maxOpen <= 0 {
+			maxOpen = 10
+		}
+		maxIdle := cfg.DBMaxIdleConns
+		if maxIdle <= 0 {
+			maxIdle = 2
+		}
+		connMaxLifetime := cfg.DBConnMaxLifetime
+		if connMaxLifetime <= 0 {
+			connMaxLifetime = 30 * time.Minute
+		}
+		connMaxIdleTime := cfg.DBConnMaxIdleTime
+		if connMaxIdleTime <= 0 {
+			connMaxIdleTime = 120 * time.Second
+		}
+
+		sqlDB.SetMaxOpenConns(maxOpen)
+		sqlDB.SetMaxIdleConns(maxIdle)
+		sqlDB.SetConnMaxLifetime(connMaxLifetime)
+		sqlDB.SetConnMaxIdleTime(connMaxIdleTime)
+
+		return &DB{
+			DB:     gdb,
+			Driver: cfg.DatabaseDriver,
+		}, nil
 	}
 
 	if cfg.DatabasePath != ":memory:" {
@@ -39,16 +102,9 @@ func Connect(cfg *config.Config) (*DB, error) {
 	dsn := fmt.Sprintf("%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(%d)&_pragma=synchronous(NORMAL)",
 		cfg.DatabasePath, cfg.SQLiteBusyTimeout)
 
-	gormLogLevel := logger.Warn
-	if cfg.LogLevel == "debug" {
-		gormLogLevel = logger.Info
-	}
-
 	gdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(gormLogLevel),
-		NowFunc: func() time.Time {
-			return time.Now().UTC()
-		},
+		Logger:  logger.Default.LogMode(gormLogLevel),
+		NowFunc: nowUTC,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
@@ -84,18 +140,31 @@ func Connect(cfg *config.Config) (*DB, error) {
 }
 
 func (d *DB) Migrate() error {
+	if d.Driver != "sqlite" && d.Driver != "postgres" {
+		return fmt.Errorf("unsupported database driver %q for migrations", d.Driver)
+	}
+
 	sqlDB, err := d.DB.DB()
 	if err != nil {
 		return err
 	}
 
-	if _, err := sqlDB.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+	schemaSQL := `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`
+	checkQuery := `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`
+	insertQuery := `INSERT INTO schema_migrations (version) VALUES (?)`
+	if d.Driver == "postgres" {
+		schemaSQL = `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)`
+		checkQuery = `SELECT COUNT(*) FROM schema_migrations WHERE version = $1`
+		insertQuery = `INSERT INTO schema_migrations (version) VALUES ($1)`
+	}
+
+	if _, err := sqlDB.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("ensure schema_migrations table: %w", err)
 	}
 
-	entries, err := fs.ReadDir(migrations.FS, ".")
+	entries, err := fs.ReadDir(migrations.FS, d.Driver)
 	if err != nil {
-		return fmt.Errorf("read migrations directory: %w", err)
+		return fmt.Errorf("read migrations directory %q: %w", d.Driver, err)
 	}
 
 	var files []string
@@ -108,14 +177,14 @@ func (d *DB) Migrate() error {
 
 	for _, name := range files {
 		var count int
-		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, name).Scan(&count); err != nil {
+		if err := sqlDB.QueryRow(checkQuery, name).Scan(&count); err != nil {
 			return fmt.Errorf("check migration %s: %w", name, err)
 		}
 		if count > 0 {
 			continue
 		}
 
-		raw, err := fs.ReadFile(migrations.FS, name)
+		raw, err := fs.ReadFile(migrations.FS, d.Driver+"/"+name)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
@@ -129,14 +198,14 @@ func (d *DB) Migrate() error {
 			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations (version) VALUES (?)`, name); err != nil {
+		if _, err := tx.Exec(insertQuery, name); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %s: %w", name, err)
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
-		slog.Info("applied database migration", "version", name)
+		slog.Info("applied database migration", "driver", d.Driver, "version", name)
 	}
 
 	return nil
@@ -152,6 +221,9 @@ func (d *DB) Ping(ctx context.Context) error {
 
 // Backup creates a consistent SQLite snapshot using VACUUM INTO.
 func (d *DB) Backup(destPath string) error {
+	if d.Driver != "sqlite" {
+		return fmt.Errorf("backup is only supported for sqlite driver, got %q", d.Driver)
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
 	}

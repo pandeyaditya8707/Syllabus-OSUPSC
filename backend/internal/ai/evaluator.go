@@ -71,7 +71,7 @@ func (s *Service) EvaluateAndUpdateProfileAsync(userID, trigger string) {
 // topic weak flags, and notifications) inside a transaction. Zero static fallback data is ever written.
 func (s *Service) EvaluateAndUpdateProfile(ctx context.Context, userID, trigger string) (*models.AIProfileEvaluation, error) {
 	if s.provider == nil || !s.provider.IsEnabled() {
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "Ollama AI engine is disabled; cannot evaluate profile.")
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_disabled", "AI service is currently disabled.")
 	}
 	if _, loaded := s.evalInFlight.LoadOrStore(userID, true); loaded {
 		return nil, middleware.NewAppError(http.StatusConflict, "evaluation_in_progress", "An AI profile evaluation is already running for this account.")
@@ -108,14 +108,16 @@ Never invent data or cite fake numbers.`
 	raw, err := s.provider.Chat(ctx, sys, usr, true)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logRun(userID, "profile_evaluation", trigger, "{}", "error", err.Error(), latency)
-		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", fmt.Sprintf("Ollama evaluation failed: %v", err))
+		errMsg := truncateErrorText(err.Error(), 300)
+		s.logRun(userID, "profile_evaluation", trigger, "{}", "error", errMsg, latency)
+		slog.Warn("ai profile evaluation failed", "user_id", userID, "trigger", trigger, "error", errMsg)
+		return nil, middleware.NewAppError(http.StatusServiceUnavailable, "ai_unavailable", "AI service is temporarily unavailable; please retry.")
 	}
 
 	var parsed aiEvalPayload
 	if jsonErr := json.Unmarshal([]byte(raw), &parsed); jsonErr != nil || strings.TrimSpace(parsed.Summary) == "" {
-		s.logRun(userID, "profile_evaluation", trigger, raw, "error", "invalid JSON returned by Ollama", latency)
-		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "Ollama returned invalid JSON for profile evaluation.")
+		s.logRun(userID, "profile_evaluation", trigger, raw, "error", "invalid JSON returned by AI provider", latency)
+		return nil, middleware.NewAppError(http.StatusBadGateway, "ai_invalid_response", "AI service returned an invalid response; please retry.")
 	}
 
 	// Strict deterministic validation & normalization

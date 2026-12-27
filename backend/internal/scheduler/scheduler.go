@@ -21,12 +21,6 @@ type Runner struct {
 }
 
 func NewRunner(db *gorm.DB, aiSvc *ai.Service, interval, evalInterval time.Duration) *Runner {
-	if interval <= 0 {
-		interval = 15 * time.Minute
-	}
-	if evalInterval <= 0 {
-		evalInterval = 10 * time.Minute
-	}
 	return &Runner{
 		db:           db,
 		aiSvc:        aiSvc,
@@ -36,22 +30,35 @@ func NewRunner(db *gorm.DB, aiSvc *ai.Service, interval, evalInterval time.Durat
 }
 
 func (r *Runner) Start(ctx context.Context) {
-	r.RunOnce(ctx)
-	go r.runAIEvaluations(ctx)
+	if r.interval <= 0 && r.evalInterval <= 0 {
+		slog.Info("background scheduler disabled: both maintenance and AI evaluation intervals <= 0")
+		return
+	}
 
-	maintTicker := time.NewTicker(r.interval)
-	aiTicker := time.NewTicker(r.evalInterval)
-	defer maintTicker.Stop()
-	defer aiTicker.Stop()
+	var maintCh <-chan time.Time
+	if r.interval > 0 {
+		r.RunOnce(ctx)
+		maintTicker := time.NewTicker(r.interval)
+		defer maintTicker.Stop()
+		maintCh = maintTicker.C
+	}
+
+	var aiCh <-chan time.Time
+	if r.evalInterval > 0 {
+		go r.runAIEvaluations(ctx)
+		aiTicker := time.NewTicker(r.evalInterval)
+		defer aiTicker.Stop()
+		aiCh = aiTicker.C
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			slog.Info("background scheduler stopped")
 			return
-		case <-maintTicker.C:
+		case <-maintCh:
 			r.RunOnce(ctx)
-		case <-aiTicker.C:
+		case <-aiCh:
 			go r.runAIEvaluations(ctx)
 		}
 	}

@@ -133,7 +133,7 @@ function SettingsForm({
           </div>
         ) : (
           <p className="text-xs text-[var(--muted)]">
-            Not yet evaluated by Ollama. The background AI engine evaluates active
+            Not yet evaluated by AI. The background AI engine evaluates active
             profiles automatically and after study/quiz/revision events.
           </p>
         )}

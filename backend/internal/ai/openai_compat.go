@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -78,7 +79,37 @@ func (p *OpenAICompatProvider) Health(ctx context.Context) bool {
 		return false
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func parseRetryAfter(headerVal string) (time.Duration, bool) {
+	v := strings.TrimSpace(headerVal)
+	if v == "" {
+		return 0, false
+	}
+	const maxRetryAfter = 3 * time.Second
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0, true
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0, true
+		}
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
 }
 
 func (p *OpenAICompatProvider) Chat(ctx context.Context, systemPrompt, userPrompt string, jsonMode bool) (string, error) {
@@ -103,6 +134,8 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, systemPrompt, userPromp
 	}
 
 	var lastErr error
+	var nextBackoff time.Duration
+	var hasCustomBackoff bool
 	attempts := p.maxRetries + 1
 	if attempts < 1 {
 		attempts = 1
@@ -111,10 +144,19 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, systemPrompt, userPromp
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(attempt*300) * time.Millisecond
-			select {
-			case <-ctx.Done():
+			if hasCustomBackoff {
+				backoff = nextBackoff
+			}
+			nextBackoff = 0
+			hasCustomBackoff = false
+			if backoff > 0 {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(backoff):
+				}
+			} else if ctx.Err() != nil {
 				return "", ctx.Err()
-			case <-time.After(backoff):
 			}
 		}
 
@@ -143,10 +185,16 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, systemPrompt, userPromp
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("%s returned status %d: %s", p.providerName, resp.StatusCode, string(rawResp))
+			lastErr = fmt.Errorf("%s returned status %d: %s", p.providerName, resp.StatusCode, truncateErrorText(string(rawResp), 300))
 			// Do not retry auth/quota/not-found client errors
 			if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 402 || resp.StatusCode == 403 || resp.StatusCode == 404 {
 				return "", lastErr
+			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+					nextBackoff = ra
+					hasCustomBackoff = true
+				}
 			}
 			continue
 		}
@@ -157,7 +205,7 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, systemPrompt, userPromp
 			continue
 		}
 		if parsed.Error != nil && parsed.Error.Message != "" {
-			lastErr = errors.New(parsed.Error.Message)
+			lastErr = errors.New(truncateErrorText(parsed.Error.Message, 300))
 			continue
 		}
 		if len(parsed.Choices) == 0 {
